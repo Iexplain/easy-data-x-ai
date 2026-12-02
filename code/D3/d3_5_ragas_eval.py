@@ -39,6 +39,9 @@ DATABASE_PATH = Path(__file__).resolve().parent / "d3_seekdb"
 EVAL_PATH = DATA_DIR / "eval_dataset.json"
 RUNS_DIR = DATA_DIR / "runs"
 DEFAULT_COLLECTION = "d3_product_kb"
+# 远程模型与 Embedding 服务可能偶发 5xx：客户端层重试，RAGAS 并发压低以减轻网关压力。
+REMOTE_MAX_RETRIES = 8
+RAGAS_MAX_WORKERS = 2
 
 
 def connect_collection(collection_name: str):
@@ -131,7 +134,15 @@ def build_generation_client():
     return OpenAI(
         api_key=config["api_key"],
         base_url=config["base_url"],
+        max_retries=REMOTE_MAX_RETRIES,
     ), config["llm_model"]
+
+
+def llm_thinking_off_body() -> dict:
+    """关闭思考模式的请求参数：DeepSeek 用 thinking，Qwen / 硅基流动用 enable_thinking。"""
+    if "deepseek.com" in Config.get_ragas_evaluator_config()["base_url"]:
+        return {"thinking": {"type": "disabled"}}
+    return {"enable_thinking": False}
 
 
 def generate_answer(client, model: str, question: str, contexts: list[str]) -> str:
@@ -141,15 +152,16 @@ def generate_answer(client, model: str, question: str, contexts: list[str]) -> s
         "不要编造错误码、版本号或时间。\n\n证据：\n"
         f"{evidence}\n\n问题：{question}"
     )
-    # Qwen3 等思考模型需关闭 thinking，否则长上下文下可能长时间无响应。
+    # 思考模型需关闭 thinking，否则长上下文下可能长时间无响应。
     response = client.chat.completions.create(
         model=model,
         messages=[{"role": "user", "content": prompt}],
         temperature=0,
         max_tokens=512,
-        extra_body={"enable_thinking": False},
+        extra_body=llm_thinking_off_body(),
     )
     return response.choices[0].message.content or ""
+
 
 
 def retrieve_case(
@@ -285,14 +297,16 @@ def build_ragas_dependencies():
             model=config["llm_model"],
             temperature=0,
             max_tokens=512,
-            extra_body={"enable_thinking": False},
+            max_retries=REMOTE_MAX_RETRIES,
+            extra_body=llm_thinking_off_body(),
         )
     )
     embeddings = LangchainEmbeddingsWrapper(
         OpenAIEmbeddings(
-            api_key=config["api_key"],
-            base_url=config["base_url"],
+            api_key=config["embedding_api_key"],
+            base_url=config["embedding_base_url"],
             model=config["embedding_model"],
+            max_retries=REMOTE_MAX_RETRIES,
         )
     )
     return llm, embeddings
@@ -308,6 +322,7 @@ def run_ragas(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         context_recall,
         faithfulness,
     )
+    from ragas.run_config import RunConfig
 
     llm, embeddings = build_ragas_dependencies()
     dataset = Dataset.from_list(
@@ -327,6 +342,7 @@ def run_ragas(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         llm=llm,
         embeddings=embeddings,
         raise_exceptions=True,
+        run_config=RunConfig(max_workers=RAGAS_MAX_WORKERS),
     )
     scores = getattr(result, "scores", None)
     if not scores:
@@ -558,8 +574,9 @@ def check_config() -> int:
         print(f"- {item}")
     if not config["missing"]:
         print(f"llm_model: {config['llm_model']}")
+        print(f"llm_base_url: {config['base_url']}")
         print(f"embedding_model: {config['embedding_model']}")
-        print(f"base_url: {config['base_url']}")
+        print(f"embedding_base_url: {config['embedding_base_url']}")
     print("RAGAS 检查不输出密钥或落盘；未触发任何模型调用。")
     return 0 if not config["missing"] else 1
 

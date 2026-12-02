@@ -51,10 +51,12 @@ class Config:
     OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "YOUR_API_KEY")
     OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
 
-    # D3 RAGAS 评测配置；未单独设置时回退到 SiliconFlow。
+    # D3 RAGAS 评测配置；未设置 RAGAS_BASE_URL 时回退到 SiliconFlow。
     RAGAS_API_KEY = os.getenv("RAGAS_API_KEY", "")
     RAGAS_BASE_URL = os.getenv("RAGAS_BASE_URL", "")
     RAGAS_LLM_MODEL = os.getenv("RAGAS_LLM_MODEL", "deepseek-ai/DeepSeek-V3")
+    RAGAS_EMBEDDING_API_KEY = os.getenv("RAGAS_EMBEDDING_API_KEY", "")
+    RAGAS_EMBEDDING_BASE_URL = os.getenv("RAGAS_EMBEDDING_BASE_URL", "")
     RAGAS_EMBEDDING_MODEL = os.getenv("RAGAS_EMBEDDING_MODEL", "")
 
     @classmethod
@@ -104,22 +106,48 @@ class Config:
 
     @classmethod
     def get_ragas_evaluator_config(cls):
-        """获取 RAGAS 评测所需的 OpenAI 兼容配置，不输出密钥。"""
-        api_key = (
-            cls.RAGAS_API_KEY
-            if cls._is_configured_value(cls.RAGAS_API_KEY)
-            else cls.SILICONFLOW_API_KEY
+        """获取 RAGAS 评测所需的 OpenAI 兼容配置，不输出密钥。
+
+        设置了 RAGAS_BASE_URL（例如 DeepSeek）时，LLM 视为独立服务：不回退到
+        SiliconFlow 的密钥和地址，embedding 也必须单独配置，避免把 embedding
+        请求发到不提供该接口的服务。
+        """
+        custom_llm = bool(cls.RAGAS_BASE_URL)
+        if custom_llm:
+            api_key = cls.RAGAS_API_KEY
+            base_url = cls.RAGAS_BASE_URL
+        else:
+            api_key = (
+                cls.RAGAS_API_KEY
+                if cls._is_configured_value(cls.RAGAS_API_KEY)
+                else cls.SILICONFLOW_API_KEY
+            )
+            base_url = cls.SILICONFLOW_BASE_URL
+        if cls._is_configured_value(cls.RAGAS_EMBEDDING_API_KEY):
+            embedding_api_key = cls.RAGAS_EMBEDDING_API_KEY
+        else:
+            embedding_api_key = "" if custom_llm else api_key
+        embedding_base_url = cls.RAGAS_EMBEDDING_BASE_URL or (
+            "" if custom_llm else base_url
         )
-        base_url = cls.RAGAS_BASE_URL or cls.SILICONFLOW_BASE_URL
+
         missing = []
         if not cls._is_configured_value(api_key):
-            missing.append("RAGAS_API_KEY 或 SILICONFLOW_API_KEY")
+            missing.append(
+                "RAGAS_API_KEY" if custom_llm else "RAGAS_API_KEY 或 SILICONFLOW_API_KEY"
+            )
+        if custom_llm and not cls._is_configured_value(embedding_api_key):
+            missing.append("RAGAS_EMBEDDING_API_KEY")
+        if custom_llm and not embedding_base_url:
+            missing.append("RAGAS_EMBEDDING_BASE_URL")
         if not cls.RAGAS_EMBEDDING_MODEL:
             missing.append("RAGAS_EMBEDDING_MODEL")
         return {
             "api_key": api_key,
             "base_url": base_url,
             "llm_model": cls.RAGAS_LLM_MODEL,
+            "embedding_api_key": embedding_api_key,
+            "embedding_base_url": embedding_base_url,
             "embedding_model": cls.RAGAS_EMBEDDING_MODEL,
             "missing": missing,
         }

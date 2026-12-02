@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -278,6 +278,9 @@ class AggregationTests(unittest.TestCase):
                 faithfulness=object(),
                 answer_relevancy=object(),
             ),
+            "ragas.run_config": SimpleNamespace(
+                RunConfig=lambda **kwargs: ("run-config", kwargs)
+            ),
         }
         rows = [
             {
@@ -368,20 +371,122 @@ class AggregationTests(unittest.TestCase):
 class RagasConfigurationTests(unittest.TestCase):
     def test_ragas_requires_explicit_embedding_model(self):
         with patch.object(Config, "RAGAS_API_KEY", "sk-example"), patch.object(
-            Config, "RAGAS_EMBEDDING_MODEL", ""
-        ):
+            Config, "RAGAS_BASE_URL", ""
+        ), patch.object(Config, "RAGAS_EMBEDDING_MODEL", ""):
             config = Config.get_ragas_evaluator_config()
 
         self.assertEqual(config["missing"], ["RAGAS_EMBEDDING_MODEL"])
 
     def test_ragas_falls_back_to_siliconflow_key(self):
         with patch.object(Config, "RAGAS_API_KEY", ""), patch.object(
-            Config, "SILICONFLOW_API_KEY", "sk-silicon"
-        ), patch.object(Config, "RAGAS_EMBEDDING_MODEL", "BAAI/bge-m3"):
+            Config, "RAGAS_BASE_URL", ""
+        ), patch.object(Config, "RAGAS_EMBEDDING_API_KEY", ""), patch.object(
+            Config, "RAGAS_EMBEDDING_BASE_URL", ""
+        ), patch.object(Config, "SILICONFLOW_API_KEY", "sk-silicon"), patch.object(
+            Config, "RAGAS_EMBEDDING_MODEL", "BAAI/bge-m3"
+        ):
             config = Config.get_ragas_evaluator_config()
 
         self.assertEqual(config["api_key"], "sk-silicon")
+        self.assertEqual(config["embedding_api_key"], "sk-silicon")
         self.assertEqual(config["missing"], [])
+
+    def test_custom_llm_requires_explicit_embedding_settings(self):
+        with patch.object(Config, "RAGAS_API_KEY", "sk-deepseek"), patch.object(
+            Config, "RAGAS_BASE_URL", "https://api.deepseek.com"
+        ), patch.object(Config, "RAGAS_EMBEDDING_API_KEY", ""), patch.object(
+            Config, "RAGAS_EMBEDDING_BASE_URL", ""
+        ), patch.object(Config, "RAGAS_EMBEDDING_MODEL", "BAAI/bge-m3"), patch.object(
+            Config, "SILICONFLOW_API_KEY", "sk-silicon"
+        ):
+            config = Config.get_ragas_evaluator_config()
+
+        self.assertEqual(
+            config["missing"],
+            ["RAGAS_EMBEDDING_API_KEY", "RAGAS_EMBEDDING_BASE_URL"],
+        )
+        self.assertEqual(config["api_key"], "sk-deepseek")
+        self.assertEqual(config["embedding_api_key"], "")
+
+    def test_custom_llm_never_uses_siliconflow_key(self):
+        with patch.object(Config, "RAGAS_API_KEY", ""), patch.object(
+            Config, "RAGAS_BASE_URL", "https://api.deepseek.com"
+        ), patch.object(Config, "SILICONFLOW_API_KEY", "sk-silicon"), patch.object(
+            Config, "RAGAS_EMBEDDING_API_KEY", "sk-embed"
+        ), patch.object(
+            Config, "RAGAS_EMBEDDING_BASE_URL", "https://embed.test/v1"
+        ), patch.object(
+            Config, "RAGAS_EMBEDDING_MODEL", "BAAI/bge-m3"
+        ):
+            config = Config.get_ragas_evaluator_config()
+
+        self.assertEqual(config["missing"], ["RAGAS_API_KEY"])
+        self.assertNotEqual(config["api_key"], "sk-silicon")
+
+    def test_custom_llm_with_full_settings_keeps_endpoints_separate(self):
+        with patch.object(Config, "RAGAS_API_KEY", "sk-deepseek"), patch.object(
+            Config, "RAGAS_BASE_URL", "https://api.deepseek.com"
+        ), patch.object(Config, "RAGAS_EMBEDDING_API_KEY", "sk-embed"), patch.object(
+            Config, "RAGAS_EMBEDDING_BASE_URL", "https://embed.test/v1"
+        ), patch.object(Config, "RAGAS_EMBEDDING_MODEL", "BAAI/bge-m3"):
+            config = Config.get_ragas_evaluator_config()
+
+        self.assertEqual(config["missing"], [])
+        self.assertEqual(config["base_url"], "https://api.deepseek.com")
+        self.assertEqual(config["embedding_base_url"], "https://embed.test/v1")
+        self.assertEqual(config["embedding_api_key"], "sk-embed")
+
+    def test_embeddings_are_built_from_embedding_endpoint_not_llm(self):
+        from d3_5_ragas_eval import build_ragas_dependencies
+
+        chat_cls = MagicMock(name="ChatOpenAI")
+        embed_cls = MagicMock(name="OpenAIEmbeddings")
+        fake_modules = {
+            "langchain_openai": SimpleNamespace(
+                ChatOpenAI=chat_cls, OpenAIEmbeddings=embed_cls
+            ),
+            "ragas": SimpleNamespace(),
+            "ragas.embeddings": SimpleNamespace(
+                LangchainEmbeddingsWrapper=lambda x: ("wrapped-embeddings", x)
+            ),
+            "ragas.llms": SimpleNamespace(
+                LangchainLLMWrapper=lambda x: ("wrapped-llm", x)
+            ),
+        }
+        with patch.dict(sys.modules, fake_modules), patch.object(
+            Config, "RAGAS_API_KEY", "sk-deepseek"
+        ), patch.object(
+            Config, "RAGAS_BASE_URL", "https://api.deepseek.com"
+        ), patch.object(Config, "RAGAS_LLM_MODEL", "deepseek-flash"), patch.object(
+            Config, "RAGAS_EMBEDDING_API_KEY", "sk-embed"
+        ), patch.object(Config, "RAGAS_EMBEDDING_BASE_URL", "https://embed.test/v1"), patch.object(
+            Config, "RAGAS_EMBEDDING_MODEL", "BAAI/bge-m3"
+        ):
+            build_ragas_dependencies()
+
+        embed_cls.assert_called_once_with(
+            api_key="sk-embed",
+            base_url="https://embed.test/v1",
+            model="BAAI/bge-m3",
+            max_retries=8,
+        )
+        chat_cls.assert_called_once_with(
+            api_key="sk-deepseek",
+            base_url="https://api.deepseek.com",
+            model="deepseek-flash",
+            temperature=0,
+            max_tokens=512,
+            max_retries=8,
+            extra_body={"thinking": {"type": "disabled"}},
+        )
+
+    def test_thinking_off_body_matches_provider(self):
+        from d3_5_ragas_eval import llm_thinking_off_body
+
+        with patch.object(Config, "RAGAS_BASE_URL", "https://api.deepseek.com"):
+            self.assertEqual(llm_thinking_off_body(), {"thinking": {"type": "disabled"}})
+        with patch.object(Config, "RAGAS_BASE_URL", ""):
+            self.assertEqual(llm_thinking_off_body(), {"enable_thinking": False})
 
     def test_generation_client_uses_ragas_config(self):
         from d3_5_ragas_eval import build_generation_client
@@ -389,6 +494,10 @@ class RagasConfigurationTests(unittest.TestCase):
         with patch.object(Config, "RAGAS_API_KEY", "sk-ragas"), patch.object(
             Config, "RAGAS_BASE_URL", "https://example.test/v1"
         ), patch.object(Config, "RAGAS_LLM_MODEL", "demo-model"), patch.object(
+            Config, "RAGAS_EMBEDDING_API_KEY", "sk-embed"
+        ), patch.object(
+            Config, "RAGAS_EMBEDDING_BASE_URL", "https://embed.test/v1"
+        ), patch.object(
             Config, "RAGAS_EMBEDDING_MODEL", "BAAI/bge-m3"
         ), patch("openai.OpenAI") as client_cls:
             client, model = build_generation_client()
@@ -396,9 +505,11 @@ class RagasConfigurationTests(unittest.TestCase):
         client_cls.assert_called_once_with(
             api_key="sk-ragas",
             base_url="https://example.test/v1",
+            max_retries=8,
         )
         self.assertEqual(model, "demo-model")
         self.assertIs(client, client_cls.return_value)
+
 
 
 if __name__ == "__main__":
